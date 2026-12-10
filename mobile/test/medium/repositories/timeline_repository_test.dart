@@ -1,8 +1,10 @@
+import 'package:drift/drift.dart' show Variable;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/infrastructure/repositories/timeline.repository.dart';
 import 'package:intl/date_symbol_data_local.dart';
 
+import '../../utils.dart';
 import '../repository_context.dart';
 
 void main() {
@@ -20,6 +22,52 @@ void main() {
 
   tearDown(() async {
     await ctx.dispose();
+  });
+
+  group('main timeline', () {
+    test('shows only the primary asset of a stack', () async {
+      final user = await ctx.newUser();
+      final stackId = TestUtils.uuid();
+      final primary = await ctx.newRemoteAsset(ownerId: user.id, stackId: stackId);
+      await ctx.newRemoteAsset(ownerId: user.id, stackId: stackId);
+      await ctx.newRemoteAsset(ownerId: user.id, stackId: stackId);
+      await ctx.newStack(id: stackId, ownerId: user.id, primaryAssetId: primary.id);
+      final unstacked = await ctx.newRemoteAsset(ownerId: user.id);
+
+      final query = sut.main([user.id], .day);
+
+      final buckets = await query.bucketSource().first;
+      expect(buckets.fold<int>(0, (sum, bucket) => sum + bucket.assetCount), 2);
+
+      final assets = await query.assetSource(0, 10);
+      expect(assets.map((asset) => (asset as RemoteAsset).id), unorderedEquals([primary.id, unstacked.id]));
+    });
+
+    test('bucket count reads remote assets from idx_remote_asset_group alone', () async {
+      // Mirrors the remote branch of mergedBucket: the index must hold stack_id so that
+      // counting a large timeline does not look up every row in remote_asset_entity.
+      final plan = await ctx.db
+          .customSelect(
+            '''
+        EXPLAIN QUERY PLAN
+        SELECT COUNT(*) FROM remote_asset_entity rae
+        LEFT JOIN stack_entity se ON rae.stack_id = se.id
+        WHERE rae.deleted_at IS NULL
+          AND rae.visibility = 0
+          AND rae.owner_id IN (?)
+          AND rae.group_date IS NOT NULL
+          AND (rae.stack_id IS NULL OR rae.id = se.primary_asset_id)
+        GROUP BY rae.group_date
+      ''',
+            variables: [Variable.withString(TestUtils.uuid())],
+          )
+          .get();
+
+      expect(
+        plan.map((row) => row.read<String>('detail')),
+        contains(contains('USING COVERING INDEX idx_remote_asset_group')),
+      );
+    });
   });
 
   group('remoteAlbum assets', () {
